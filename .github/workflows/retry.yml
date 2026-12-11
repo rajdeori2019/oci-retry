@@ -50,7 +50,7 @@ jobs:
           TENANCY: ${{ secrets.OCI_TENANCY }}
           SSH_PUB: ${{ secrets.OCI_SSH_PUB }}
         run: |
-          set -u
+          set +e -u
           exists=$(oci compute instance list -c "$TENANCY" --display-name "$NAME" --all \
                    --query "length(data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'])" \
                    --raw-output 2>auth.err) || { echo "::error::Oracle login failed"; grep -iE '"code"|"message"' auth.err | head -2; exit 1; }
