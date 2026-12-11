@@ -25,6 +25,8 @@ jobs:
       TRY_MINUTES: "28"
       OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
     steps:
+      - uses: actions/checkout@v4
+
       - name: Oracle API config (from secrets)
         env:
           OCI_KEY: ${{ secrets.OCI_KEY }}
@@ -76,7 +78,7 @@ jobs:
                   --display-name "$NAME" --shape VM.Standard.A1.Flex \
                   --shape-config "{\"ocpus\": $OCPUS, \"memoryInGBs\": $MEM}" \
                   --image-id "$IMAGE" --subnet-id "$SUBNET" --assign-public-ip true \
-                  --boot-volume-size-in-gbs 100 --ssh-authorized-keys-file key.pub \
+                  --boot-volume-size-in-gbs 100 --ssh-authorized-keys-file key.pub --user-data-file cloud-init.sh \
                   --query 'data."lifecycle-state"' --raw-output 2>&1)
             rc=$?
             if [ $rc -eq 0 ]; then
