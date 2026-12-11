@@ -48,6 +48,7 @@ jobs:
         id: try
         env:
           TENANCY: ${{ secrets.OCI_TENANCY }}
+          SSH_PUB: ${{ secrets.OCI_SSH_PUB }}
         run: |
           set -u
           exists=$(oci compute instance list -c "$TENANCY" --display-name "$NAME" --all \
@@ -62,9 +63,7 @@ jobs:
                   --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output)
           STACK_ID=$(oci resource-manager stack list -c "$TENANCY" --display-name "$STACK" --query 'data[0].id' --raw-output)
           for v in "$AD" "$SUBNET" "$IMAGE" "$STACK_ID"; do echo "::add-mask::$v"; done
-          oci resource-manager stack get --stack-id "$STACK_ID" --query 'data.variables' > vars.json
-          python3 -c "import json;v=json.load(open('vars.json'));k=[x for x in v.values() if isinstance(x,str) and x.startswith('ssh-')];open('key.pub','w').write(k[0]+'\n')" \
-            || { echo "::error::No SSH public key found in stack variables"; exit 1; }
+          case "$SSH_PUB" in ssh-*) printf '%s\n' "$SSH_PUB" > key.pub ;; *) echo "::error::Add the OCI_SSH_PUB secret (starts with ssh-rsa)"; exit 1 ;; esac
           for x in SUBNET IMAGE; do [ -n "${!x}" ] && [ "${!x}" != "null" ] || { echo "::error::$x not found"; exit 1; }; done
           echo "Login OK. Subnet, image and SSH key found. Starting tries."
 
