@@ -1,0 +1,105 @@
+name: Oracle A1 server retry
+
+on:
+  schedule:
+    - cron: "3,33 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: oci-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      REGION: ap-hyderabad-1
+      NAME: tri-reel-studio
+      STACK: tri-reel-studio
+      TRY_MINUTES: "28"
+      OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+    steps:
+      - name: Oracle API config (from secrets)
+        env:
+          OCI_KEY: ${{ secrets.OCI_KEY }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+        run: |
+          for s in OCI_KEY OCI_TENANCY OCI_USER OCI_FINGERPRINT; do
+            [ -n "${!s}" ] || { echo "::error::Missing secret $s"; exit 1; }
+          done
+          mkdir -p ~/.oci
+          printf '%s\n' "$OCI_KEY" > ~/.oci/key.pem && chmod 600 ~/.oci/key.pem
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "$OCI_USER" "$OCI_FINGERPRINT" "$OCI_TENANCY" "$REGION" "$HOME/.oci/key.pem" > ~/.oci/config
+          chmod 600 ~/.oci/config
+
+      - name: Install OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Keep trying for ~28 minutes
+        id: try
+        env:
+          TENANCY: ${{ secrets.OCI_TENANCY }}
+        run: |
+          set -u
+          exists=$(oci compute instance list -c "$TENANCY" --display-name "$NAME" --all \
+                   --query "length(data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'])" \
+                   --raw-output 2>auth.err) || { echo "::error::Oracle login failed"; grep -iE '"code"|"message"' auth.err | head -2; exit 1; }
+          if [ "${exists:-0}" != "0" ]; then echo "Server already exists."; echo "done=yes" >> "$GITHUB_OUTPUT"; echo "shape=existing" >> "$GITHUB_OUTPUT"; exit 0; fi
+
+          AD=$(oci iam availability-domain list -c "$TENANCY" --query 'data[0].name' --raw-output)
+          SUBNET=$(oci network subnet list -c "$TENANCY" --display-name tri-public-subnet --query 'data[0].id' --raw-output)
+          IMAGE=$(oci compute image list -c "$TENANCY" --operating-system "Canonical Ubuntu" \
+                  --operating-system-version "24.04" --shape VM.Standard.A1.Flex \
+                  --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output)
+          STACK_ID=$(oci resource-manager stack list -c "$TENANCY" --display-name "$STACK" --query 'data[0].id' --raw-output)
+          for v in "$AD" "$SUBNET" "$IMAGE" "$STACK_ID"; do echo "::add-mask::$v"; done
+          oci resource-manager stack get --stack-id "$STACK_ID" --query 'data.variables' > vars.json
+          python3 -c "import json;v=json.load(open('vars.json'));k=[x for x in v.values() if isinstance(x,str) and x.startswith('ssh-')];open('key.pub','w').write(k[0]+'\n')" \
+            || { echo "::error::No SSH public key found in stack variables"; exit 1; }
+          for x in SUBNET IMAGE; do [ -n "${!x}" ] && [ "${!x}" != "null" ] || { echo "::error::$x not found"; exit 1; }; done
+          echo "Login OK. Subnet, image and SSH key found. Starting tries."
+
+          end=$(( $(date +%s) + TRY_MINUTES*60 ))
+          n=0
+          while [ "$(date +%s)" -lt "$end" ]; do
+            n=$((n+1))
+            if [ $((n % 2)) -eq 1 ]; then OCPUS=2; MEM=12; else OCPUS=1; MEM=6; fi
+            out=$(oci compute instance launch -c "$TENANCY" --availability-domain "$AD" \
+                  --display-name "$NAME" --shape VM.Standard.A1.Flex \
+                  --shape-config "{\"ocpus\": $OCPUS, \"memoryInGBs\": $MEM}" \
+                  --image-id "$IMAGE" --subnet-id "$SUBNET" --assign-public-ip true \
+                  --boot-volume-size-in-gbs 100 --ssh-authorized-keys-file key.pub \
+                  --query 'data."lifecycle-state"' --raw-output 2>&1)
+            rc=$?
+            if [ $rc -eq 0 ]; then
+              echo "Try $n ($OCPUS OCPU / $MEM GB): SERVER CREATED"
+              echo "done=yes" >> "$GITHUB_OUTPUT"; echo "shape=$OCPUS OCPU / $MEM GB" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            if echo "$out" | grep -qiE "capacity|TooManyRequests|429"; then
+              echo "Try $n ($OCPUS OCPU / $MEM GB): no capacity"
+            else
+              echo "Try $n ($OCPUS OCPU / $MEM GB): other error:"; echo "$out" | grep -iE '"code"|"message"' | head -2
+            fi
+            sleep 60
+          done
+          echo "No capacity in $n tries. Next run in ~30 minutes."
+          echo "done=no" >> "$GITHUB_OUTPUT"
+
+      - name: Tell Prafulla and stop retrying
+        if: steps.try.outputs.done == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Oracle server tri-reel-studio is ready (${{ steps.try.outputs.shape }})" \
+            --body "Oracle created the free ARM server with a public IP. Tell Claude 'Oracle server ready'. This retry workflow has switched itself off."
+          gh workflow disable "Oracle A1 server retry" --repo "$GITHUB_REPOSITORY"
